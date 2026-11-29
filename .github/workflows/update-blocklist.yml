@@ -1,0 +1,144 @@
+name: Update Disposable Email Blocklist
+
+on:
+  schedule:
+    # Run every Sunday at 00:00 UTC
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-blocklist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@v4
+
+      - name: Fetch and Validate Upstream Blocklist
+        id: fetch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BLOCKLIST_PATH="EmailDomainValidator/disposable_email_blocklist.conf"
+          UPSTREAM_URL="https://raw.githubusercontent.com/disposable-email-domains/disposable-email-domains/master/disposable_email_blocklist.conf"
+          TMP_FILE=$(mktemp)
+
+          curl -fsSL --max-time 30 "$UPSTREAM_URL" -o "$TMP_FILE"
+
+          # Sanity check: ensure file is non-empty, has at least 5,000 domains, and looks like plain text domains (not an HTML error page)
+          NEW_COUNT=$(grep -cve '^\s*$' "$TMP_FILE" || true)
+          if [ "$NEW_COUNT" -lt 5000 ]; then
+            echo "Error: Upstream blocklist has suspiciously few entries ($NEW_COUNT). Aborting."
+            exit 1
+          fi
+
+          if grep -qi '<html' "$TMP_FILE"; then
+            echo "Error: Upstream response appears to be HTML rather than a domain list. Aborting."
+            exit 1
+          fi
+
+          OLD_COUNT=$(grep -cve '^\s*$' "$BLOCKLIST_PATH")
+
+          # Compare normalized content (ignoring CRLF vs LF differences)
+          if diff -q <(tr -d '\r' < "$BLOCKLIST_PATH") <(tr -d '\r' < "$TMP_FILE") > /dev/null; then
+            echo "No changes detected in upstream disposable blocklist ($NEW_COUNT domains)."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            rm -f "$TMP_FILE"
+            exit 0
+          fi
+
+          mv "$TMP_FILE" "$BLOCKLIST_PATH"
+
+          DELTA=$((NEW_COUNT - OLD_COUNT))
+          if [ "$DELTA" -ge 0 ]; then
+            DELTA_STR="+$DELTA"
+          else
+            DELTA_STR="$DELTA"
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "old_count=$OLD_COUNT" >> "$GITHUB_OUTPUT"
+          echo "new_count=$NEW_COUNT" >> "$GITHUB_OUTPUT"
+          echo "delta=$DELTA_STR" >> "$GITHUB_OUTPUT"
+
+          # Update rounded domain counts in README.md and .csproj
+          python3 - "$NEW_COUNT" <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          new_count = int(sys.argv[1])
+          rounded = f"{(new_count // 100) * 100:,}+"
+
+          readme_path = Path("README.md")
+          readme = readme_path.read_text(encoding="utf-8")
+          readme = re.sub(
+              r"\*\*[0-9,]+\+ Embedded Disposable Domains\*\*",
+              f"**{rounded} Embedded Disposable Domains**",
+              readme,
+          )
+          readme = re.sub(
+              r"\*\*[0-9,]+\+ precompiled disposable domains\*\*",
+              f"**{rounded} precompiled disposable domains**",
+              readme,
+          )
+          readme_path.write_text(readme, encoding="utf-8")
+
+          csproj_path = Path("EmailDomainValidator/EmailDomainValidator.csproj")
+          csproj = csproj_path.read_text(encoding="utf-8")
+          csproj = re.sub(
+              r"\([0-9,]+\+ blocked domains\)",
+              f"({rounded} blocked domains)",
+              csproj,
+          )
+          csproj_path.write_text(csproj, encoding="utf-8")
+
+          print(f"Updated documentation and package metadata to {rounded} domains.")
+          EOF
+
+      - name: Set Up .NET
+        if: steps.fetch.outputs.changed == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Build and Run Tests
+        if: steps.fetch.outputs.changed == 'true'
+        run: |
+          dotnet restore
+          dotnet build --configuration Release --no-restore
+          dotnet test --configuration Release --no-build --verbosity normal
+
+      - name: Create Pull Request
+        if: steps.fetch.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          base: master
+          branch: chore/update-disposable-blocklist
+          delete-branch: true
+          commit-message: "chore(blocklist): update disposable email blocklist (${{ steps.fetch.outputs.old_count }} -> ${{ steps.fetch.outputs.new_count }} domains)"
+          title: "chore(blocklist): update disposable email blocklist (${{ steps.fetch.outputs.delta }} domains)"
+          body: |
+            ## Automated Disposable Blocklist Sync
+
+            This PR updates the embedded disposable email domain blocklist from [`disposable-email-domains`](https://github.com/disposable-email-domains/disposable-email-domains).
+
+            | Metric | Count |
+            |---|---|
+            | Previous domains | `${{ steps.fetch.outputs.old_count }}` |
+            | Updated domains | `${{ steps.fetch.outputs.new_count }}` |
+            | Net change | `${{ steps.fetch.outputs.delta }}` |
+
+            ### Checks Performed
+            - Verified upstream file integrity and minimum entry count.
+            - Updated domain count references in `README.md` and `EmailDomainValidator.csproj`.
+            - Verified `dotnet build` and `dotnet test` pass on `.NET 8.0` and `.NET 10.0`.
+          labels: |
+            dependencies
+            automated
