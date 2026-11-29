@@ -8,7 +8,7 @@
     <PackageId>EmailDomainValidator</PackageId>
     <VersionPrefix>2.1.0</VersionPrefix>
     <Authors>John Kehinde</Authors>
-    <Description>A high-performance .NET library for complete email validation: format checking, disposable domain detection (9,100+ blocked domains), typo suggestions, B2B corporate filters (free webmail and role-based detection), DataAnnotation attributes, batch streaming, and real DNS MX record verification.</Description>
+    <Description>A high-performance .NET library for complete email validation: format checking, disposable domain detection (10,400+ blocked domains), typo suggestions, B2B corporate filters (free webmail and role-based detection), DataAnnotation attributes, batch streaming, and real DNS MX record verification.</Description>
     <PackageTags>email;validation;disposable-email;mx-records;dns;email-validator;anti-spam;typo-detection;b2b;dataannotations;batch-validation</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
