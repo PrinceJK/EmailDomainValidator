@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Collections.Frozen;
+
 namespace EmailDomainValidator
 {
     /// <summary>
@@ -28,29 +31,50 @@ namespace EmailDomainValidator
             "rediffmail.com"
         ];
 
+        private static readonly FrozenSet<string> PopularDomainSet =
+            PopularDomains.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+#if NET9_0_OR_GREATER
+        private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> PopularDomainSpanLookup =
+            PopularDomainSet.GetAlternateLookup<ReadOnlySpan<char>>();
+#endif
+
         /// <summary>
         /// Attempts to find a close match for <paramref name="domain"/> among popular email providers.
         /// Returns null if <paramref name="domain"/> is already an exact match or no close match is found within <paramref name="maxDistance"/>.
         /// </summary>
         public static string? SuggestDomain(string domain, int maxDistance = 2)
         {
-            if (string.IsNullOrWhiteSpace(domain)) return null;
+            if (string.IsNullOrWhiteSpace(domain) || maxDistance < 1) return null;
 
-            var cleanDomain = domain.Trim().TrimEnd('.').ToLowerInvariant();
+            ReadOnlySpan<char> cleanDomain = domain.AsSpan().Trim().TrimEnd('.');
+            if (cleanDomain.IsEmpty) return null;
+
+            // O(1) exact-match check
+#if NET9_0_OR_GREATER
+            if (PopularDomainSpanLookup.Contains(cleanDomain))
+                return null;
+#else
+            var cleanString = cleanDomain.Length == domain.Length ? domain : cleanDomain.ToString();
+            if (PopularDomainSet.Contains(cleanString))
+                return null;
+#endif
 
             string? bestMatch = null;
-            int bestDistance = int.MaxValue;
+            int bestDistance = maxDistance + 1;
 
             foreach (var popular in PopularDomains)
             {
-                if (string.Equals(cleanDomain, popular, StringComparison.OrdinalIgnoreCase))
-                    return null; // Already an exact match, no typo
+                if (Math.Abs(cleanDomain.Length - popular.Length) >= bestDistance)
+                    continue;
 
-                int dist = DamerauLevenshteinDistance(cleanDomain, popular);
-                if (dist <= maxDistance && dist < bestDistance)
+                int dist = DamerauLevenshteinDistance(cleanDomain, popular.AsSpan());
+                if (dist < bestDistance)
                 {
                     bestDistance = dist;
                     bestMatch = popular;
+                    if (bestDistance == 1)
+                        return bestMatch; // Cannot beat distance 1 since exact matches were already ruled out
                 }
             }
 
@@ -65,36 +89,79 @@ namespace EmailDomainValidator
             if (string.IsNullOrEmpty(source)) return string.IsNullOrEmpty(target) ? 0 : target.Length;
             if (string.IsNullOrEmpty(target)) return source.Length;
 
+            return DamerauLevenshteinDistance(source.AsSpan(), target.AsSpan());
+        }
+
+        private static int DamerauLevenshteinDistance(ReadOnlySpan<char> source, ReadOnlySpan<char> target)
+        {
             int lenSource = source.Length;
             int lenTarget = target.Length;
 
+            if (lenSource == 0) return lenTarget;
+            if (lenTarget == 0) return lenSource;
             if (Math.Abs(lenSource - lenTarget) > 3) return int.MaxValue;
 
-            var d = new int[lenSource + 1, lenTarget + 1];
+            int rowLen = lenTarget + 1;
+            int totalInts = rowLen * 3;
+            int[]? rented = null;
+            Span<int> buffer = totalInts <= 384
+                ? stackalloc int[totalInts]
+                : (rented = ArrayPool<int>.Shared.Rent(totalInts)).AsSpan(0, totalInts);
 
-            for (int i = 0; i <= lenSource; i++) d[i, 0] = i;
-            for (int j = 0; j <= lenTarget; j++) d[0, j] = j;
-
-            for (int i = 1; i <= lenSource; i++)
+            try
             {
-                for (int j = 1; j <= lenTarget; j++)
+                Span<int> prevPrev = buffer.Slice(0, rowLen);
+                Span<int> prev = buffer.Slice(rowLen, rowLen);
+                Span<int> curr = buffer.Slice(rowLen * 2, rowLen);
+
+                for (int j = 0; j <= lenTarget; j++)
+                    prev[j] = j;
+
+                char prevSourceChar = '\0';
+
+                for (int i = 1; i <= lenSource; i++)
                 {
-                    int cost = char.ToLowerInvariant(source[i - 1]) == char.ToLowerInvariant(target[j - 1]) ? 0 : 1;
+                    char sourceChar = char.ToLowerInvariant(source[i - 1]);
+                    curr[0] = i;
 
-                    d[i, j] = Math.Min(
-                        Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1),
-                        d[i - 1, j - 1] + cost);
+                    char prevTargetChar = '\0';
 
-                    if (i > 1 && j > 1 &&
-                        char.ToLowerInvariant(source[i - 1]) == char.ToLowerInvariant(target[j - 2]) &&
-                        char.ToLowerInvariant(source[i - 2]) == char.ToLowerInvariant(target[j - 1]))
+                    for (int j = 1; j <= lenTarget; j++)
                     {
-                        d[i, j] = Math.Min(d[i, j], d[i - 2, j - 2] + cost);
-                    }
-                }
-            }
+                        char targetChar = char.ToLowerInvariant(target[j - 1]);
+                        int cost = sourceChar == targetChar ? 0 : 1;
 
-            return d[lenSource, lenTarget];
+                        int del = prev[j] + 1;
+                        int ins = curr[j - 1] + 1;
+                        int sub = prev[j - 1] + cost;
+                        int best = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+
+                        if (i > 1 && j > 1 && sourceChar == prevTargetChar && prevSourceChar == targetChar)
+                        {
+                            int trans = prevPrev[j - 2] + cost;
+                            if (trans < best) best = trans;
+                        }
+
+                        curr[j] = best;
+                        prevTargetChar = targetChar;
+                    }
+
+                    prevSourceChar = sourceChar;
+
+                    // Rotate rows: prevPrev <- prev, prev <- curr, curr <- old prevPrev
+                    var tmp = prevPrev;
+                    prevPrev = prev;
+                    prev = curr;
+                    curr = tmp;
+                }
+
+                return prev[lenTarget];
+            }
+            finally
+            {
+                if (rented != null)
+                    ArrayPool<int>.Shared.Return(rented);
+            }
         }
     }
 }

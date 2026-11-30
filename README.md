@@ -33,8 +33,9 @@
   - [FluentValidation](#fluentvalidation)
 - [Configuration Options](#configuration-options)
 - [Disposable Blocklist & Updates](#disposable-blocklist--updates)
-- [Performance & Security Architecture](#performance--security-architecture)
+- [Performance & Benchmarks](#performance--benchmarks)
 - [API Reference](#api-reference)
+- [Changelog](#changelog)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -533,17 +534,46 @@ public class ValidationResult
 
 ---
 
-## Performance & Security Architecture
+## Performance & Benchmarks
+
+### Architecture
 
 | Feature | Implementation | Benefit |
 |---|---|---|
-| **Set Lookups** | `FrozenSet<string>` (.NET 8+) | \(O(1)\) lookups with zero allocation and optimized hashing. |
-| **Domain Parsing** | `ReadOnlySpan<char>` / `IdnMapping` | Zero heap allocations during domain parsing; handles Unicode domains. |
-| **Regex Engine** | `[GeneratedRegex]` with 250ms timeout | Compile-time source generation, Native AOT ready, immune to ReDoS. |
-| **Cache Safety** | `MemoryCache` with `SizeLimit` + LRU compaction | Immune to cache-flooding memory exhaustion attacks. |
-| **SSRF Defense** | Scheme validation & IP filtering | Prevents requests to local ports and cloud metadata services. |
-| **I/O Streaming** | `HttpCompletionOption.ResponseHeadersRead` | Streams blocklists line-by-line; prevents memory bombs. |
+| **Set Lookups** | `FrozenSet<string>` (.NET 8+) | `O(1)` lookups with optimized hashing across 10,400+ domains. |
+| **Typo Engine** | 3-row `stackalloc` Damerau-Levenshtein + `FrozenSet` | Zero heap array allocations per comparison; 48x faster than 2D array DP. |
+| **Regex Engine** | `[GeneratedRegex]` with 250ms timeout | Compile-time source generation, zero allocations, Native AOT ready, immune to ReDoS. |
+| **Cache Safety** | Dedicated `MemoryCache` with `SizeLimit` + single-flight coalescing | Prevents cache-flooding DoS and DNS cache stampedes. |
+| **SSRF Defense** | HTTPS enforcement, per-hop redirect validation & IP filtering | Blocks loopback, private, CGNAT, IPv6 ULA, and cloud metadata addresses. |
+| **I/O Streaming** | `HttpCompletionOption.ResponseHeadersRead` + `BoundedReadStream` | Enforces strict raw-byte streaming limits; prevents memory bombs. |
 | **Batch Concurrency** | `System.Threading.Channels` + `Parallel.ForEachAsync` | High throughput with backpressure and low memory footprint. |
+
+### BenchmarkDotNet Results (.NET 10.0, X64 RyuJIT)
+
+| Method | Mean | Allocated |
+|---|---:|---:|
+| `IsValidFormat` (valid) | 67.9 ns | 0 B |
+| `IsValidFormat` (invalid) | 126.9 ns | 0 B |
+| `IsRoleBasedEmail` | 34.9 ns | 96 B |
+| `IsDisposableEmail` (10,400+ domains, clean) | 233.4 ns | 80 B |
+| `IsDisposableEmail` (10,400+ domains, hit) | 244.5 ns | 56 B |
+| `IsDisposableEmail` (subdomain hit) | 357.8 ns | 120 B |
+| `IsFreeWebmail` | 241.6 ns | 40 B |
+| `NormalizeEmail` (Gmail alias) | 365.2 ns | 296 B |
+| `SuggestDomainCorrection` (typo) | 547.7 ns | 40 B |
+| `ValidateEmailWithResult` (full pipeline, cached MX) | 9.46 µs | 432 B |
+
+Run the benchmark suite locally:
+
+```bash
+dotnet run -c Release --project EmailDomainValidator.Benchmarks -- --filter *
+```
+
+---
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ---
 
