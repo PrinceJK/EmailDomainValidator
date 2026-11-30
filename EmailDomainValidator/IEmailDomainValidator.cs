@@ -17,6 +17,12 @@ namespace EmailDomainValidator
         /// <summary>Attempts to find a suggested domain correction for common typos (e.g. user@gamil.com -> user@gmail.com).</summary>
         string? SuggestDomainCorrection(string email);
 
+        /// <summary>
+        /// Canonicalizes an email address to help detect provider aliases and duplicate signups
+        /// (e.g. <c>j.o.h.n+trial@googlemail.com</c> -&gt; <c>john@gmail.com</c>).
+        /// </summary>
+        string NormalizeEmail(string email, bool stripSubaddressing = true, bool stripProviderDots = true);
+
         /// <summary>Checks whether the email domain has resolvable MX records (sync).</summary>
         bool HasValidMxRecords(string email);
 

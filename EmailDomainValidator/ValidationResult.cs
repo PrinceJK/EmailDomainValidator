@@ -18,6 +18,7 @@ namespace EmailDomainValidator
         public bool IsValid { get; }
         public ValidationFailureReason FailureReason { get; }
         public string? Email { get; }
+        public string? NormalizedEmail { get; }
         public string? SuggestedEmail { get; }
         public string? SuggestedDomain { get; }
         public bool IsDisposable { get; }
@@ -32,11 +33,13 @@ namespace EmailDomainValidator
             string? suggestedDomain = null,
             bool isDisposable = false,
             bool isFreeWebmail = false,
-            bool isRoleBased = false)
+            bool isRoleBased = false,
+            string? normalizedEmail = null)
         {
             IsValid = isValid;
             FailureReason = reason;
             Email = email;
+            NormalizedEmail = normalizedEmail;
             SuggestedEmail = suggestedEmail;
             SuggestedDomain = suggestedDomain;
             IsDisposable = isDisposable;
@@ -49,7 +52,8 @@ namespace EmailDomainValidator
             string? suggestedEmail = null,
             string? suggestedDomain = null,
             bool isFreeWebmail = false,
-            bool isRoleBased = false) =>
+            bool isRoleBased = false,
+            string? normalizedEmail = null) =>
             new ValidationResult(
                 true,
                 ValidationFailureReason.None,
@@ -58,7 +62,8 @@ namespace EmailDomainValidator
                 suggestedDomain,
                 isDisposable: false,
                 isFreeWebmail: isFreeWebmail,
-                isRoleBased: isRoleBased);
+                isRoleBased: isRoleBased,
+                normalizedEmail: normalizedEmail);
 
         public static ValidationResult Fail(
             ValidationFailureReason reason,
@@ -67,7 +72,8 @@ namespace EmailDomainValidator
             string? suggestedDomain = null,
             bool isDisposable = false,
             bool isFreeWebmail = false,
-            bool isRoleBased = false) =>
+            bool isRoleBased = false,
+            string? normalizedEmail = null) =>
             new ValidationResult(
                 false,
                 reason,
@@ -76,7 +82,8 @@ namespace EmailDomainValidator
                 suggestedDomain,
                 isDisposable: isDisposable,
                 isFreeWebmail: isFreeWebmail,
-                isRoleBased: isRoleBased);
+                isRoleBased: isRoleBased,
+                normalizedEmail: normalizedEmail);
 
         public static implicit operator bool(ValidationResult result) => result.IsValid;
 
