@@ -1,4 +1,11 @@
+using DnsClient;
+using DnsClient.Protocol;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using NSubstitute;
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.Net;
 using Validator = EmailDomainValidator.EmailValidator;
 using DataAnnotationsValidator = System.ComponentModel.DataAnnotations.Validator;
@@ -14,6 +21,7 @@ public class StaticValidatorTests
     // ── ValidateEmail ────────────────────────────────────────────────────────
 
     [Theory]
+    [Trait("Category", "Integration")]
     [InlineData("test@example.com", true)]
     [InlineData("test@mailinator.com", false)]
     [InlineData("invalid-email", false)]
@@ -61,10 +69,12 @@ public class StaticValidatorTests
     // ── HasValidMxRecords (sync — real DNS MX query) ─────────────────────────
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void HasValidMxRecords_KnownGoodDomain_ReturnsTrue()
         => Assert.True(Validator.HasValidMxRecords("user@gmail.com"));
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void HasValidMxRecords_NonExistentDomain_ReturnsFalse()
         => Assert.False(Validator.HasValidMxRecords("user@this-domain-does-not-exist-xyz123.com"));
 
@@ -77,16 +87,19 @@ public class StaticValidatorTests
     // ── HasValidMxRecordsAsync ───────────────────────────────────────────────
 
     [Fact]
+    [Trait("Category", "Integration")]
     public async Task HasValidMxRecordsAsync_KnownGoodDomain_ReturnsTrue()
         => Assert.True(await Validator.HasValidMxRecordsAsync("user@gmail.com"));
 
     [Fact]
+    [Trait("Category", "Integration")]
     public async Task HasValidMxRecordsAsync_NonExistentDomain_ReturnsFalse()
         => Assert.False(await Validator.HasValidMxRecordsAsync("user@this-domain-does-not-exist-xyz123.com"));
 
     // ── ValidateEmailAsync ───────────────────────────────────────────────────
 
     [Fact]
+    [Trait("Category", "Integration")]
     public async Task ValidateEmailAsync_ValidEmail_ReturnsTrue()
         => Assert.True(await Validator.ValidateEmailAsync("test@example.com"));
 
@@ -120,6 +133,7 @@ public class StaticValidatorTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void ValidateEmailWithResult_NoMxRecords_ReturnsCorrectReason()
     {
         var result = Validator.ValidateEmailWithResult("user@this-domain-does-not-exist-xyz123.com");
@@ -128,6 +142,7 @@ public class StaticValidatorTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void ValidateEmailWithResult_ValidEmail_ReturnsSuccess()
     {
         var result = Validator.ValidateEmailWithResult("test@example.com");
@@ -240,14 +255,17 @@ public class EmailDomainValidatorServiceTests
     // ── HasValidMxRecords (real DNS MX) ──────────────────────────────────────
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void HasValidMxRecords_KnownGoodDomain_ReturnsTrue()
         => Assert.True(_sut.HasValidMxRecords("user@gmail.com"));
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void HasValidMxRecords_NonExistentDomain_ReturnsFalse()
         => Assert.False(_sut.HasValidMxRecords("user@this-domain-does-not-exist-xyz123.com"));
 
     [Fact]
+    [Trait("Category", "Integration")]
     public async Task HasValidMxRecordsAsync_KnownGoodDomain_ReturnsTrue()
         => Assert.True(await _sut.HasValidMxRecordsAsync("user@gmail.com"));
 
@@ -268,6 +286,7 @@ public class EmailDomainValidatorServiceTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void ValidateEmailWithResult_NoMx_CorrectReason()
     {
         var r = _sut.ValidateEmailWithResult("user@this-domain-does-not-exist-xyz123.com");
@@ -275,6 +294,7 @@ public class EmailDomainValidatorServiceTests
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
     public void ValidateEmailWithResult_Valid_Success()
     {
         var r = _sut.ValidateEmailWithResult("test@example.com");
@@ -630,7 +650,7 @@ public class TypoDetectorTests
     public void ValidateEmailWithResult_WithTypoSuggestionsEnabled_PopulatesSuggestion()
     {
         var opts = new EmailValidatorOptions { EnableTypoSuggestions = true };
-        var svc = new EmailDomainValidatorService(opts);
+        using var svc = new EmailDomainValidatorService(opts, dnsClient: DnsTestHelper.CreateMockDns(hasMx: false));
         var result = svc.ValidateEmailWithResult("alex@gamil.com");
 
         Assert.Equal("gmail.com", result.SuggestedDomain);
@@ -641,7 +661,7 @@ public class TypoDetectorTests
     public async Task ValidateEmailWithResultAsync_WithTypoSuggestionsEnabled_PopulatesSuggestion()
     {
         var opts = new EmailValidatorOptions { EnableTypoSuggestions = true };
-        var svc = new EmailDomainValidatorService(opts);
+        using var svc = new EmailDomainValidatorService(opts, dnsClient: DnsTestHelper.CreateMockDns(hasMx: false));
         var result = await svc.ValidateEmailWithResultAsync("alex@hotmial.com");
 
         Assert.Equal("hotmail.com", result.SuggestedDomain);
@@ -818,7 +838,7 @@ public class ListFilteringTests
         {
             BlockedTlds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".xyz", ".top", ".click" }
         };
-        var svc = new EmailDomainValidatorService(opts);
+        using var svc = new EmailDomainValidatorService(opts, dnsClient: DnsTestHelper.CreateMockDns(hasMx: true));
 
         var result = svc.ValidateEmailWithResult(email);
         if (shouldBeBlocked)
@@ -828,10 +848,10 @@ public class ListFilteringTests
         }
         else
         {
-            // Allowed TLD - should not fail due to BlockedTld
             Assert.NotEqual(ValidationFailureReason.BlockedTld, result.FailureReason);
         }
     }
+
     [Fact]
     public void BlockedDomains_CaseSensitiveUserHashSet_StillMatchesCaseInsensitively()
     {
@@ -840,7 +860,7 @@ public class ListFilteringTests
             // Intentionally omit StringComparer.OrdinalIgnoreCase
             BlockedDomains = new HashSet<string> { "Competitor.COM" }
         };
-        using var svc = new EmailDomainValidatorService(opts);
+        using var svc = new EmailDomainValidatorService(opts, dnsClient: DnsTestHelper.CreateMockDns(hasMx: true));
 
         var result = svc.ValidateEmailWithResult("ceo@competitor.com");
         Assert.False(result.IsValid);
@@ -855,10 +875,10 @@ public class ListFilteringTests
             // Intentionally omit StringComparer.OrdinalIgnoreCase
             AllowedDomains = new HashSet<string> { "MyCompany.ORG" }
         };
-        using var svc = new EmailDomainValidatorService(opts);
+        using var svc = new EmailDomainValidatorService(opts, dnsClient: DnsTestHelper.CreateMockDns(hasMx: true));
 
         var allowed = svc.ValidateEmailWithResult("alice@mycompany.org");
-        Assert.NotEqual(ValidationFailureReason.DomainNotAllowed, allowed.FailureReason);
+        Assert.True(allowed.IsValid);
 
         var denied = svc.ValidateEmailWithResult("alice@other.org");
         Assert.Equal(ValidationFailureReason.DomainNotAllowed, denied.FailureReason);
@@ -874,7 +894,7 @@ public class ListFilteringTests
         {
             BlockedTlds = new HashSet<string> { "top" }
         };
-        using var svc = new EmailDomainValidatorService(opts);
+        using var svc = new EmailDomainValidatorService(opts, dnsClient: DnsTestHelper.CreateMockDns(hasMx: true));
 
         var result = svc.ValidateEmailWithResult(email);
         if (shouldBeBlocked)
@@ -1171,5 +1191,317 @@ internal sealed class ChunkedNoLengthHttpMessageHandler : HttpMessageHandler
             length = 0;
             return false; // Omit Content-Length header
         }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DNS Coalescing, NegativeCacheTtl, Logging & OpenTelemetry Metrics tests
+// ═══════════════════════════════════════════════════════════════════════════
+public class DnsResilienceAndObservabilityTests
+{
+    [Fact]
+    public async Task HasValidMxRecordsAsync_ConcurrentRequestsForSameDomain_CoalescesIntoSingleDnsQuery()
+    {
+        int queryCount = 0;
+        var gate = new TaskCompletionSource<IDnsQueryResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mockDns = Substitute.For<ILookupClient>();
+
+        mockDns.QueryAsync(
+                Arg.Any<string>(),
+                QueryType.MX,
+                Arg.Any<QueryClass>(),
+                Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                Interlocked.Increment(ref queryCount);
+                return gate.Task;
+            });
+
+        using var svc = new EmailDomainValidatorService(dnsClient: mockDns);
+
+        var tasks = Enumerable.Range(0, 20)
+            .Select(i => svc.HasValidMxRecordsAsync($"user{i}@coalesce-example.com"))
+            .ToArray();
+
+        // Release the single shared DNS lookup
+        gate.SetResult(DnsTestHelper.CreateMxResponse("coalesce-example.com", hasMx: true));
+
+        var results = await Task.WhenAll(tasks);
+
+        Assert.All(results, Assert.True);
+        Assert.Equal(1, queryCount);
+    }
+
+    [Fact]
+    public async Task HasValidMxRecordsAsync_NegativeCacheTtl_ExpiresFasterThanPositiveCacheTtl()
+    {
+        int calls = 0;
+        var mockDns = Substitute.For<ILookupClient>();
+        mockDns.QueryAsync(
+                Arg.Any<string>(),
+                QueryType.MX,
+                Arg.Any<QueryClass>(),
+                Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                int current = Interlocked.Increment(ref calls);
+                return Task.FromResult(DnsTestHelper.CreateMxResponse("flaky-domain.com", hasMx: current > 1));
+            });
+
+        var opts = new EmailValidatorOptions
+        {
+            CacheTtl = TimeSpan.FromHours(1),
+            NegativeCacheTtl = TimeSpan.FromMilliseconds(60)
+        };
+        using var svc = new EmailDomainValidatorService(opts, dnsClient: mockDns);
+
+        // First call returns false and caches with short NegativeCacheTtl
+        Assert.False(await svc.HasValidMxRecordsAsync("a@flaky-domain.com"));
+        // Immediate second call hits negative cache (still 1 DNS call)
+        Assert.False(await svc.HasValidMxRecordsAsync("b@flaky-domain.com"));
+        Assert.Equal(1, calls);
+
+        // Wait for NegativeCacheTtl to expire, then re-query
+        await Task.Delay(120);
+        Assert.True(await svc.HasValidMxRecordsAsync("c@flaky-domain.com"));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task HasValidMxRecordsAsync_OnDnsException_LogsWarningAndReturnsFalse()
+    {
+        var mockDns = Substitute.For<ILookupClient>();
+        mockDns.QueryAsync(
+                Arg.Any<string>(),
+                QueryType.MX,
+                Arg.Any<QueryClass>(),
+                Arg.Any<CancellationToken>())
+            .Returns<Task<IDnsQueryResponse>>(_ => throw new DnsResponseException("Simulated DNS timeout"));
+
+        var logger = new CapturingLogger<EmailDomainValidatorService>();
+        using var svc = new EmailDomainValidatorService(dnsClient: mockDns, logger: logger);
+
+        var hasMx = await svc.HasValidMxRecordsAsync("user@timeout-domain.com");
+
+        Assert.False(hasMx);
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("timeout-domain.com"));
+    }
+
+    [Fact]
+    public async Task Metrics_RecordsValidationsDnsLookupsCacheHitsAndBlocklistUpdates()
+    {
+        var recorded = new ConcurrentBag<string>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter.Name == EmailValidatorMetrics.MeterName)
+                meterListener.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, _, _, _) => recorded.Add(instrument.Name));
+        listener.SetMeasurementEventCallback<double>((instrument, _, _, _) => recorded.Add(instrument.Name));
+        listener.Start();
+
+        var handler = new FakeHttpMessageHandler("metrics-blocked.com\n");
+        var opts = new EmailValidatorOptions { AllowInsecureBlocklistUrls = true };
+        using var svc = new EmailDomainValidatorService(
+            opts,
+            dnsClient: DnsTestHelper.CreateMockDns(hasMx: true),
+            httpClient: new HttpClient(handler));
+
+        // First validation triggers DNS lookup + validation counter
+        var first = await svc.ValidateEmailWithResultAsync("alice@metrics-corp.com");
+        Assert.True(first.IsValid);
+
+        // Second validation for same domain triggers DNS cache hit
+        var second = await svc.ValidateEmailWithResultAsync("bob@metrics-corp.com");
+        Assert.True(second.IsValid);
+
+        // Blocklist refresh triggers blocklist update counter
+        await svc.UpdateBlocklistAsync("http://fake-url/blocklist.txt");
+
+        Assert.Contains("email_validator.validations", recorded);
+        Assert.Contains("email_validator.dns.lookups", recorded);
+        Assert.Contains("email_validator.dns.lookup_duration", recorded);
+        Assert.Contains("email_validator.dns.cache_hits", recorded);
+        Assert.Contains("email_validator.blocklist.updates", recorded);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Email Canonicalization / Anti-Abuse Normalization tests
+// ═══════════════════════════════════════════════════════════════════════════
+public class EmailNormalizerTests
+{
+    [Theory]
+    [InlineData("J.o.h.n+trial2@gmail.com", "john@gmail.com")]
+    [InlineData("Jane.Doe+newsletter@googlemail.com", "janedoe@gmail.com")]
+    [InlineData("  USER+tag@GMAIL.COM  ", "user@gmail.com")]
+    [InlineData("jane.doe+promo@outlook.com", "jane.doe@outlook.com")]
+    [InlineData("first.last+sales@company.org", "first.last@company.org")]
+    [InlineData("simple@example.com", "simple@example.com")]
+    public void Normalize_CanonicalizesExpectedProviderAliases(string input, string expected)
+    {
+        Assert.Equal(expected, EmailNormalizer.Normalize(input));
+        Assert.Equal(expected, Validator.NormalizeEmail(input));
+    }
+
+    [Fact]
+    public void Normalize_RespectsFlags()
+    {
+        Assert.Equal("john+tag@gmail.com", EmailNormalizer.Normalize("j.o.h.n+tag@gmail.com", stripSubaddressing: false, stripProviderDots: true));
+        Assert.Equal("j.o.h.n@gmail.com", EmailNormalizer.Normalize("j.o.h.n+tag@gmail.com", stripSubaddressing: true, stripProviderDots: false));
+    }
+
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData("", "")]
+    [InlineData("   ", "")]
+    public void Normalize_NullOrWhitespace_ReturnsEmpty(string? input, string expected)
+        => Assert.Equal(expected, EmailNormalizer.Normalize(input!));
+
+    [Fact]
+    public async Task ValidateEmailWithResultAsync_PopulatesNormalizedEmail()
+    {
+        using var svc = new EmailDomainValidatorService(dnsClient: DnsTestHelper.CreateMockDns(hasMx: true));
+        var result = await svc.ValidateEmailWithResultAsync("J.o.h.n+trial99@googlemail.com");
+
+        Assert.True(result.IsValid);
+        Assert.Equal("john@gmail.com", result.NormalizedEmail);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Built-in Blocklist Auto-Refresh Hosted Service tests
+// ═══════════════════════════════════════════════════════════════════════════
+public class AutoRefreshHostedServiceTests
+{
+    [Fact]
+    public void AddEmailDomainValidatorAutoRefresh_RegistersSingleHostedServiceEvenIfCalledTwice()
+    {
+        var sp = new ServiceCollection()
+            .AddEmailDomainValidator()
+            .AddEmailDomainValidatorAutoRefresh(TimeSpan.FromHours(6))
+            .AddEmailDomainValidatorAutoRefresh(TimeSpan.FromHours(12))
+            .BuildServiceProvider();
+
+        var hostedServices = sp.GetServices<IHostedService>().ToList();
+        Assert.Single(hostedServices);
+        Assert.Equal(TimeSpan.FromHours(12), sp.GetRequiredService<EmailValidatorOptions>().BlocklistRefreshInterval);
+    }
+
+    [Fact]
+    public void AddEmailDomainValidatorAutoRefresh_ZeroOrNegativeInterval_ThrowsArgumentOutOfRangeException()
+    {
+        var services = new ServiceCollection();
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => services.AddEmailDomainValidatorAutoRefresh(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task AutoRefreshHostedService_RefreshesBlocklistOnStartup()
+    {
+        var handler = new FakeHttpMessageHandler("auto-refreshed-spam.com\n");
+        var options = new EmailValidatorOptions
+        {
+            AllowInsecureBlocklistUrls = true,
+            BlocklistUpdateUrl = "http://fake-url/list.txt",
+            BlocklistRefreshInterval = TimeSpan.FromHours(1),
+            RefreshBlocklistOnStartup = true
+        };
+
+        var services = new ServiceCollection();
+        services.AddSingleton(options);
+        services.AddSingleton<IEmailDomainValidator>(_ =>
+            new EmailDomainValidatorService(options, httpClient: new HttpClient(handler)));
+        services.AddEmailDomainValidatorAutoRefresh();
+
+        using var sp = services.BuildServiceProvider();
+        var validator = sp.GetRequiredService<IEmailDomainValidator>();
+        var hostedService = sp.GetRequiredService<IHostedService>();
+
+        Assert.False(validator.IsDisposableEmail("user@auto-refreshed-spam.com"));
+
+        await hostedService.StartAsync(CancellationToken.None);
+        // Give startup task a brief moment to execute the in-memory fake HTTP request
+        await Task.Delay(100);
+        await hostedService.StopAsync(CancellationToken.None);
+
+        Assert.True(validator.IsDisposableEmail("user@auto-refreshed-spam.com"));
+    }
+
+    [Fact]
+    public async Task AutoRefreshHostedService_WhenUpdateFails_LogsWarningAndDoesNotCrash()
+    {
+        var validator = Substitute.For<IEmailDomainValidator>();
+        validator.UpdateBlocklistAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new HttpRequestException("Network unavailable"));
+
+        var options = new EmailValidatorOptions
+        {
+            BlocklistUpdateUrl = "https://example.com/list.txt",
+            BlocklistRefreshInterval = TimeSpan.FromHours(1),
+            RefreshBlocklistOnStartup = true
+        };
+        var logger = new CapturingLogger<BlocklistRefreshBackgroundService>();
+
+        using var hostedService = new BlocklistRefreshBackgroundService(validator, options, logger);
+
+        await hostedService.StartAsync(CancellationToken.None);
+        await Task.Delay(100);
+        await hostedService.StopAsync(CancellationToken.None);
+
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Additional test helpers (mock DNS + capturing logger)
+// ═══════════════════════════════════════════════════════════════════════════
+
+internal static class DnsTestHelper
+{
+    public static ILookupClient CreateMockDns(bool hasMx)
+    {
+        var mockDns = Substitute.For<ILookupClient>();
+        mockDns.Query(Arg.Any<string>(), QueryType.MX, Arg.Any<QueryClass>())
+            .Returns(call => CreateMxResponse(call.ArgAt<string>(0), hasMx));
+        mockDns.QueryAsync(Arg.Any<string>(), QueryType.MX, Arg.Any<QueryClass>(), Arg.Any<CancellationToken>())
+            .Returns(call => Task.FromResult(CreateMxResponse(call.ArgAt<string>(0), hasMx)));
+        return mockDns;
+    }
+
+    public static IDnsQueryResponse CreateMxResponse(string domain, bool hasMx)
+    {
+        var response = Substitute.For<IDnsQueryResponse>();
+        var records = hasMx
+            ? new List<DnsResourceRecord>
+              {
+                  new MxRecord(
+                      new ResourceRecordInfo(domain, ResourceRecordType.MX, QueryClass.IN, 300, 0),
+                      10,
+                      DnsString.Parse($"mail.{domain}."))
+              }
+            : new List<DnsResourceRecord>();
+
+        response.Answers.Returns(records);
+        return response;
+    }
+}
+
+internal sealed class CapturingLogger<T> : ILogger<T>
+{
+    public ConcurrentQueue<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(
+        LogLevel logLevel,
+        EventId eventId,
+        TState state,
+        Exception? exception,
+        Func<TState, Exception?, string> formatter)
+    {
+        Entries.Enqueue((logLevel, formatter(state, exception), exception));
     }
 }

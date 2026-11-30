@@ -1,6 +1,9 @@
 using DnsClient;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Reflection;
@@ -19,9 +22,14 @@ namespace EmailDomainValidator
         private readonly ILookupClient _dnsClient;
         private readonly HttpClient? _httpClient;
         private readonly IHttpClientFactory? _httpClientFactory;
+        private readonly ILogger<EmailDomainValidatorService>? _logger;
         private readonly bool _ownsCache;
         private readonly bool _ownsHttpClient;
         private bool _disposed;
+
+        // Per-domain single-flight dictionary preventing DNS cache stampedes under high concurrency
+        private readonly ConcurrentDictionary<string, Lazy<Task<bool>>> _inFlightDnsLookups =
+            new(StringComparer.OrdinalIgnoreCase);
 
         // Normalized custom filter sets for case-insensitive O(1) lookups
         private readonly FrozenSet<string>? _blockedDomains;
@@ -83,8 +91,9 @@ namespace EmailDomainValidator
             EmailValidatorOptions? options = null,
             IMemoryCache? cache = null,
             ILookupClient? dnsClient = null,
-            HttpClient? httpClient = null)
-            : this(options, cache, dnsClient, httpClient, httpClientFactory: null)
+            HttpClient? httpClient = null,
+            ILogger<EmailDomainValidatorService>? logger = null)
+            : this(options, cache, dnsClient, httpClient, httpClientFactory: null, logger)
         {
         }
 
@@ -92,8 +101,9 @@ namespace EmailDomainValidator
             EmailValidatorOptions? options,
             IMemoryCache? cache,
             ILookupClient? dnsClient,
-            IHttpClientFactory? httpClientFactory)
-            : this(options, cache, dnsClient, httpClient: null, httpClientFactory: httpClientFactory)
+            IHttpClientFactory? httpClientFactory,
+            ILogger<EmailDomainValidatorService>? logger = null)
+            : this(options, cache, dnsClient, httpClient: null, httpClientFactory, logger)
         {
         }
 
@@ -102,9 +112,11 @@ namespace EmailDomainValidator
             IMemoryCache? cache,
             ILookupClient? dnsClient,
             HttpClient? httpClient,
-            IHttpClientFactory? httpClientFactory)
+            IHttpClientFactory? httpClientFactory,
+            ILogger<EmailDomainValidatorService>? logger)
         {
             _options = options ?? new EmailValidatorOptions();
+            _logger = logger;
 
             if (cache != null)
             {
@@ -200,7 +212,7 @@ namespace EmailDomainValidator
             return false;
         }
 
-        // ── Free Webmail & Role-Based ────────────────────────────────────────
+        // ── Free Webmail, Role-Based, Typo & Normalization ───────────────────
 
         public bool IsFreeWebmail(string email)
         {
@@ -233,6 +245,9 @@ namespace EmailDomainValidator
             return TypoDetector.SuggestDomain(domain, _options.MaxTypoDistance);
         }
 
+        public string NormalizeEmail(string email, bool stripSubaddressing = true, bool stripProviderDots = true)
+            => EmailNormalizer.Normalize(email, stripSubaddressing, stripProviderDots);
+
         // ── MX Records ───────────────────────────────────────────────────────
 
         /// <summary>
@@ -260,8 +275,12 @@ namespace EmailDomainValidator
         {
             var cacheKey = CacheKey(domain);
             if (_cache.TryGetValue(cacheKey, out bool cached))
+            {
+                EmailValidatorMetrics.RecordDnsCacheHit(cached);
                 return cached;
+            }
 
+            var startTimestamp = Stopwatch.GetTimestamp();
             try
             {
                 var result = _dnsClient.Query(domain, QueryType.MX);
@@ -279,10 +298,14 @@ namespace EmailDomainValidator
                 }
 
                 SetCacheEntry(cacheKey, hasMx);
+                EmailValidatorMetrics.RecordDnsLookup(hasMx ? "valid" : "invalid", Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return hasMx;
             }
-            catch
+            catch (Exception ex)
             {
+                EmailValidatorMetrics.RecordDnsLookup("error", Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                if (_logger != null)
+                    LogDnsLookupError(_logger, domain, ex);
                 return false;
             }
         }
@@ -291,30 +314,75 @@ namespace EmailDomainValidator
         {
             var cacheKey = CacheKey(domain);
             if (_cache.TryGetValue(cacheKey, out bool cached))
+            {
+                EmailValidatorMetrics.RecordDnsCacheHit(cached);
                 return cached;
+            }
+
+            // Single-flight coalescing: concurrent callers for the same uncached domain share one DNS query.
+            var lazyLookup = _inFlightDnsLookups.GetOrAdd(
+                domain,
+                static (d, state) => new Lazy<Task<bool>>(
+                    () => state.ExecuteDnsLookupAndRemoveAsync(d),
+                    LazyThreadSafetyMode.ExecutionAndPublication),
+                this);
 
             try
             {
-                var result = await _dnsClient.QueryAsync(domain, QueryType.MX, cancellationToken: cancellationToken);
+                return await lazyLookup.Value.WaitAsync(cancellationToken);
+            }
+            finally
+            {
+                // Safety cleanup in case task completed synchronously or threw before inner finally ran
+                if (lazyLookup.IsValueCreated && lazyLookup.Value.IsCompleted)
+                {
+                    _inFlightDnsLookups.TryRemove(new KeyValuePair<string, Lazy<Task<bool>>>(domain, lazyLookup));
+                }
+            }
+        }
+
+        private async Task<bool> ExecuteDnsLookupAndRemoveAsync(string domain)
+        {
+            var cacheKey = CacheKey(domain);
+            var startTimestamp = Stopwatch.GetTimestamp();
+
+            try
+            {
+                // Re-check cache in case a previous flight just populated it
+                if (_cache.TryGetValue(cacheKey, out bool cached))
+                {
+                    EmailValidatorMetrics.RecordDnsCacheHit(cached);
+                    return cached;
+                }
+
+                var result = await _dnsClient.QueryAsync(domain, QueryType.MX);
                 var hasMx = HasAcceptableMxRecords(result);
 
                 if (!hasMx && _options.AllowAddressRecordFallback)
                 {
-                    var aResult = await _dnsClient.QueryAsync(domain, QueryType.A, cancellationToken: cancellationToken);
+                    var aResult = await _dnsClient.QueryAsync(domain, QueryType.A);
                     hasMx = aResult.Answers.ARecords().Any();
                     if (!hasMx)
                     {
-                        var aaaaResult = await _dnsClient.QueryAsync(domain, QueryType.AAAA, cancellationToken: cancellationToken);
+                        var aaaaResult = await _dnsClient.QueryAsync(domain, QueryType.AAAA);
                         hasMx = aaaaResult.Answers.AaaaRecords().Any();
                     }
                 }
 
                 SetCacheEntry(cacheKey, hasMx);
+                EmailValidatorMetrics.RecordDnsLookup(hasMx ? "valid" : "invalid", Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
                 return hasMx;
             }
-            catch
+            catch (Exception ex)
             {
+                EmailValidatorMetrics.RecordDnsLookup("error", Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+                if (_logger != null)
+                    LogDnsLookupError(_logger, domain, ex);
                 return false;
+            }
+            finally
+            {
+                _inFlightDnsLookups.TryRemove(domain, out _);
             }
         }
 
@@ -346,27 +414,36 @@ namespace EmailDomainValidator
                 allowFreeWebmail: _options.AllowFreeWebmail,
                 allowRoleBased: _options.AllowRoleBasedEmails);
 
+            ValidationResult result;
             if (preCheck.EarlyFailure != null)
-                return preCheck.EarlyFailure;
-
-            if (!HasValidMxRecordsForDomain(preCheck.Domain))
             {
-                return ValidationResult.Fail(
+                result = preCheck.EarlyFailure;
+            }
+            else if (!HasValidMxRecordsForDomain(preCheck.Domain))
+            {
+                result = ValidationResult.Fail(
                     ValidationFailureReason.NoMxRecords,
                     email,
                     preCheck.SuggestedEmail,
                     preCheck.SuggestedDomain,
                     preCheck.IsDisposable,
                     preCheck.IsFreeWebmail,
-                    preCheck.IsRoleBased);
+                    preCheck.IsRoleBased,
+                    preCheck.NormalizedEmail);
+            }
+            else
+            {
+                result = ValidationResult.Success(
+                    email,
+                    preCheck.SuggestedEmail,
+                    preCheck.SuggestedDomain,
+                    preCheck.IsFreeWebmail,
+                    preCheck.IsRoleBased,
+                    preCheck.NormalizedEmail);
             }
 
-            return ValidationResult.Success(
-                email,
-                preCheck.SuggestedEmail,
-                preCheck.SuggestedDomain,
-                preCheck.IsFreeWebmail,
-                preCheck.IsRoleBased);
+            EmailValidatorMetrics.RecordValidation(result);
+            return result;
         }
 
         public async Task<ValidationResult> ValidateEmailWithResultAsync(string email, CancellationToken cancellationToken = default)
@@ -377,27 +454,36 @@ namespace EmailDomainValidator
                 allowFreeWebmail: _options.AllowFreeWebmail,
                 allowRoleBased: _options.AllowRoleBasedEmails);
 
+            ValidationResult result;
             if (preCheck.EarlyFailure != null)
-                return preCheck.EarlyFailure;
-
-            if (!await HasValidMxRecordsForDomainAsync(preCheck.Domain, cancellationToken))
             {
-                return ValidationResult.Fail(
+                result = preCheck.EarlyFailure;
+            }
+            else if (!await HasValidMxRecordsForDomainAsync(preCheck.Domain, cancellationToken))
+            {
+                result = ValidationResult.Fail(
                     ValidationFailureReason.NoMxRecords,
                     email,
                     preCheck.SuggestedEmail,
                     preCheck.SuggestedDomain,
                     preCheck.IsDisposable,
                     preCheck.IsFreeWebmail,
-                    preCheck.IsRoleBased);
+                    preCheck.IsRoleBased,
+                    preCheck.NormalizedEmail);
+            }
+            else
+            {
+                result = ValidationResult.Success(
+                    email,
+                    preCheck.SuggestedEmail,
+                    preCheck.SuggestedDomain,
+                    preCheck.IsFreeWebmail,
+                    preCheck.IsRoleBased,
+                    preCheck.NormalizedEmail);
             }
 
-            return ValidationResult.Success(
-                email,
-                preCheck.SuggestedEmail,
-                preCheck.SuggestedDomain,
-                preCheck.IsFreeWebmail,
-                preCheck.IsRoleBased);
+            EmailValidatorMetrics.RecordValidation(result);
+            return result;
         }
 
         /// <summary>
@@ -411,7 +497,6 @@ namespace EmailDomainValidator
             bool allowFreeWebmail,
             bool allowRoleBased)
         {
-            // Enforce the stricter of service-level and attribute-level settings for free webmail and role-based checks.
             bool effectiveAllowFreeWebmail = allowFreeWebmail && _options.AllowFreeWebmail;
             bool effectiveAllowRoleBased = allowRoleBased && _options.AllowRoleBasedEmails;
 
@@ -421,34 +506,44 @@ namespace EmailDomainValidator
                 allowFreeWebmail: effectiveAllowFreeWebmail,
                 allowRoleBased: effectiveAllowRoleBased);
 
+            ValidationResult result;
             if (preCheck.EarlyFailure != null)
-                return preCheck.EarlyFailure;
-
-            if (requireMx && !HasValidMxRecordsForDomain(preCheck.Domain))
             {
-                return ValidationResult.Fail(
+                result = preCheck.EarlyFailure;
+            }
+            else if (requireMx && !HasValidMxRecordsForDomain(preCheck.Domain))
+            {
+                result = ValidationResult.Fail(
                     ValidationFailureReason.NoMxRecords,
                     email,
                     preCheck.SuggestedEmail,
                     preCheck.SuggestedDomain,
                     preCheck.IsDisposable,
                     preCheck.IsFreeWebmail,
-                    preCheck.IsRoleBased);
+                    preCheck.IsRoleBased,
+                    preCheck.NormalizedEmail);
+            }
+            else
+            {
+                result = new ValidationResult(
+                    isValid: true,
+                    reason: ValidationFailureReason.None,
+                    email: email,
+                    suggestedEmail: preCheck.SuggestedEmail,
+                    suggestedDomain: preCheck.SuggestedDomain,
+                    isDisposable: preCheck.IsDisposable,
+                    isFreeWebmail: preCheck.IsFreeWebmail,
+                    isRoleBased: preCheck.IsRoleBased,
+                    normalizedEmail: preCheck.NormalizedEmail);
             }
 
-            return new ValidationResult(
-                isValid: true,
-                reason: ValidationFailureReason.None,
-                email: email,
-                suggestedEmail: preCheck.SuggestedEmail,
-                suggestedDomain: preCheck.SuggestedDomain,
-                isDisposable: preCheck.IsDisposable,
-                isFreeWebmail: preCheck.IsFreeWebmail,
-                isRoleBased: preCheck.IsRoleBased);
+            EmailValidatorMetrics.RecordValidation(result);
+            return result;
         }
 
         private readonly record struct PreMxEvaluation(
             string Domain,
+            string? NormalizedEmail,
             string? SuggestedDomain,
             string? SuggestedEmail,
             bool IsDisposable,
@@ -465,10 +560,11 @@ namespace EmailDomainValidator
             if (string.IsNullOrWhiteSpace(email) || !IsValidFormat(email) || !TryGetDomain(email, out var domain))
             {
                 return new PreMxEvaluation(
-                    string.Empty, null, null, false, false, false,
+                    string.Empty, null, null, null, false, false, false,
                     ValidationResult.Fail(ValidationFailureReason.InvalidFormat, email));
             }
 
+            var normalizedEmail = EmailNormalizer.Normalize(email);
             bool isDisposable = IsDisposableDomain(domain);
             bool isFreeWebmail = FreeWebmailDomains.Contains(domain);
             bool isRoleBased = IsRoleBasedEmail(email);
@@ -494,8 +590,8 @@ namespace EmailDomainValidator
                     if (domain.EndsWith(tld, StringComparison.OrdinalIgnoreCase))
                     {
                         return new PreMxEvaluation(
-                            domain, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
-                            ValidationResult.Fail(ValidationFailureReason.BlockedTld, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased));
+                            domain, normalizedEmail, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
+                            ValidationResult.Fail(ValidationFailureReason.BlockedTld, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased, normalizedEmail));
                     }
                 }
             }
@@ -504,43 +600,43 @@ namespace EmailDomainValidator
             if (_blockedDomains != null && _blockedDomains.Contains(domain))
             {
                 return new PreMxEvaluation(
-                    domain, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
-                    ValidationResult.Fail(ValidationFailureReason.BlockedDomain, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased));
+                    domain, normalizedEmail, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
+                    ValidationResult.Fail(ValidationFailureReason.BlockedDomain, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased, normalizedEmail));
             }
 
             // Check custom allowed domains (whitelist)
             if (_allowedDomains != null && _allowedDomains.Count > 0 && !_allowedDomains.Contains(domain))
             {
                 return new PreMxEvaluation(
-                    domain, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
-                    ValidationResult.Fail(ValidationFailureReason.DomainNotAllowed, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased));
+                    domain, normalizedEmail, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
+                    ValidationResult.Fail(ValidationFailureReason.DomainNotAllowed, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased, normalizedEmail));
             }
 
             // Check disposable
             if (!allowDisposable && isDisposable)
             {
                 return new PreMxEvaluation(
-                    domain, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
-                    ValidationResult.Fail(ValidationFailureReason.DisposableDomain, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased));
+                    domain, normalizedEmail, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
+                    ValidationResult.Fail(ValidationFailureReason.DisposableDomain, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased, normalizedEmail));
             }
 
             // Check role-based restriction
             if (!allowRoleBased && isRoleBased)
             {
                 return new PreMxEvaluation(
-                    domain, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
-                    ValidationResult.Fail(ValidationFailureReason.RoleBasedEmail, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased));
+                    domain, normalizedEmail, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
+                    ValidationResult.Fail(ValidationFailureReason.RoleBasedEmail, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased, normalizedEmail));
             }
 
             // Check free webmail restriction
             if (!allowFreeWebmail && isFreeWebmail)
             {
                 return new PreMxEvaluation(
-                    domain, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
-                    ValidationResult.Fail(ValidationFailureReason.FreeWebmailDomain, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased));
+                    domain, normalizedEmail, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased,
+                    ValidationResult.Fail(ValidationFailureReason.FreeWebmailDomain, email, suggestedEmail, suggestedDomain, isDisposable, isFreeWebmail, isRoleBased, normalizedEmail));
             }
 
-            return new PreMxEvaluation(domain, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased, null);
+            return new PreMxEvaluation(domain, normalizedEmail, suggestedDomain, suggestedEmail, isDisposable, isFreeWebmail, isRoleBased, null);
         }
 
         // ── Batch Validation ─────────────────────────────────────────────────
@@ -618,37 +714,52 @@ namespace EmailDomainValidator
             if (!Uri.TryCreate(url, UriKind.Absolute, out var currentUri))
                 throw new ArgumentException($"Invalid blocklist URL format: '{url}'.", nameof(url));
 
-            var client = _httpClientFactory != null
-                ? _httpClientFactory.CreateClient(ServiceCollectionExtensions.HttpClientName)
-                : _httpClient!;
-
-            using var response = await SendWithValidatedRedirectsAsync(client, currentUri, cancellationToken);
-            response.EnsureSuccessStatusCode();
-
-            if (response.Content.Headers.ContentLength.HasValue &&
-                response.Content.Headers.ContentLength.Value > _options.MaxBlocklistSizeBytes)
+            try
             {
-                throw new InvalidOperationException(
-                    $"Blocklist response size ({response.Content.Headers.ContentLength.Value} bytes) exceeds maximum allowed size of {_options.MaxBlocklistSizeBytes} bytes.");
-            }
+                var client = _httpClientFactory != null
+                    ? _httpClientFactory.CreateClient(ServiceCollectionExtensions.HttpClientName)
+                    : _httpClient!;
 
-            await using var rawStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await using var boundedStream = new BoundedReadStream(rawStream, _options.MaxBlocklistSizeBytes);
-            using var reader = new StreamReader(boundedStream);
+                using var response = await SendWithValidatedRedirectsAsync(client, currentUri, cancellationToken);
+                response.EnsureSuccessStatusCode();
 
-            var lines = new List<string>();
-            string? line;
-
-            while ((line = await reader.ReadLineAsync(cancellationToken)) != null)
-            {
-                var trimmed = line.Trim();
-                if (!string.IsNullOrWhiteSpace(trimmed) && !trimmed.StartsWith("//"))
+                if (response.Content.Headers.ContentLength.HasValue &&
+                    response.Content.Headers.ContentLength.Value > _options.MaxBlocklistSizeBytes)
                 {
-                    lines.Add(trimmed);
+                    throw new InvalidOperationException(
+                        $"Blocklist response size ({response.Content.Headers.ContentLength.Value} bytes) exceeds maximum allowed size of {_options.MaxBlocklistSizeBytes} bytes.");
                 }
-            }
 
-            _blocklist = lines.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+                await using var rawStream = await response.Content.ReadAsStreamAsync(cancellationToken);
+                await using var boundedStream = new BoundedReadStream(rawStream, _options.MaxBlocklistSizeBytes);
+                using var reader = new StreamReader(boundedStream);
+
+                var lines = new List<string>();
+                string? line;
+
+                while ((line = await reader.ReadLineAsync(cancellationToken)) != null)
+                {
+                    var trimmed = line.Trim();
+                    if (!string.IsNullOrWhiteSpace(trimmed) && !trimmed.StartsWith("//"))
+                    {
+                        lines.Add(trimmed);
+                    }
+                }
+
+                var updated = lines.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+                _blocklist = updated;
+
+                EmailValidatorMetrics.RecordBlocklistUpdate(success: true);
+                if (_logger != null)
+                    LogBlocklistUpdated(_logger, updated.Count, url);
+            }
+            catch (Exception ex)
+            {
+                EmailValidatorMetrics.RecordBlocklistUpdate(success: false);
+                if (_logger != null)
+                    LogBlocklistUpdateFailed(_logger, url, ex);
+                throw;
+            }
         }
 
         private async Task<HttpResponseMessage> SendWithValidatedRedirectsAsync(
@@ -808,15 +919,38 @@ namespace EmailDomainValidator
             GC.SuppressFinalize(this);
         }
 
+        // ── Structured Logging ───────────────────────────────────────────────
+
+        [LoggerMessage(
+            EventId = 1001,
+            Level = LogLevel.Warning,
+            Message = "DNS MX lookup failed for domain {Domain}.")]
+        private static partial void LogDnsLookupError(ILogger logger, string domain, Exception exception);
+
+        [LoggerMessage(
+            EventId = 1002,
+            Level = LogLevel.Information,
+            Message = "Disposable email blocklist updated with {DomainCount} domains from {BlocklistUrl}.")]
+        private static partial void LogBlocklistUpdated(ILogger logger, int domainCount, string blocklistUrl);
+
+        [LoggerMessage(
+            EventId = 1003,
+            Level = LogLevel.Warning,
+            Message = "Failed to update disposable email blocklist from {BlocklistUrl}.")]
+        private static partial void LogBlocklistUpdateFailed(ILogger logger, string blocklistUrl, Exception exception);
+
         // ── Helpers ──────────────────────────────────────────────────────────
 
         private static string CacheKey(string domain) => $"mx:{domain}";
 
         private void SetCacheEntry(string cacheKey, bool value)
         {
+            var ttl = value ? _options.CacheTtl : _options.NegativeCacheTtl;
+            if (ttl <= TimeSpan.Zero) return;
+
             var entryOptions = new MemoryCacheEntryOptions
             {
-                AbsoluteExpirationRelativeToNow = _options.CacheTtl,
+                AbsoluteExpirationRelativeToNow = ttl,
                 Size = 1
             };
             _cache.Set(cacheKey, value, entryOptions);

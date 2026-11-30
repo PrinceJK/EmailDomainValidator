@@ -8,10 +8,10 @@
     <IsAotCompatible>true</IsAotCompatible>
     <IsTrimmable>true</IsTrimmable>
     <PackageId>EmailDomainValidator</PackageId>
-    <VersionPrefix>2.1.1</VersionPrefix>
+    <VersionPrefix>2.2.0</VersionPrefix>
     <Authors>John Kehinde</Authors>
-    <Description>A high-performance .NET library for complete email validation: format checking, disposable domain detection (10,400+ blocked domains), typo suggestions, B2B corporate filters (free webmail and role-based detection), DataAnnotation attributes, batch streaming, and real DNS MX record verification.</Description>
-    <PackageTags>email;validation;disposable-email;mx-records;dns;email-validator;anti-spam;typo-detection;b2b;dataannotations;batch-validation</PackageTags>
+    <Description>A high-performance .NET library for complete email validation: format checking, disposable domain detection (10,400+ blocked domains), typo suggestions, email canonicalization, B2B corporate filters, DataAnnotation attributes, batch streaming, auto-refreshing blocklists, OpenTelemetry metrics, and DNS MX verification.</Description>
+    <PackageTags>email;validation;disposable-email;mx-records;dns;email-validator;anti-spam;typo-detection;b2b;dataannotations;batch-validation;canonicalization;opentelemetry</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/PrinceJK/EmailDomainValidator</PackageProjectUrl>
     <RepositoryUrl>https://github.com/PrinceJK/EmailDomainValidator.git</RepositoryUrl>
@@ -24,6 +24,10 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="EmailDomainValidator.Test" />
+  </ItemGroup>
 
   <ItemGroup>
     <None Remove="disposable_email_blocklist.conf" />
@@ -39,12 +43,16 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
     <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="8.0.1" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="8.0.1" />
     <PackageReference Include="Microsoft.Extensions.Http" Version="8.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.2" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="10.0.1" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.1" />
     <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.1" />
   </ItemGroup>
 </Project>

@@ -3,15 +3,40 @@ namespace EmailDomainValidator
     public class EmailValidatorOptions
     {
         /// <summary>
-        /// How long DNS MX lookup results are cached. Defaults to 1 hour.
+        /// Default upstream URL for the community-maintained disposable email blocklist.
+        /// </summary>
+        public const string DefaultBlocklistUrl =
+            "https://raw.githubusercontent.com/disposable-email-domains/disposable-email-domains/master/disposable_email_blocklist.conf";
+
+        /// <summary>
+        /// How long positive DNS MX lookup results are cached. Defaults to 1 hour.
         /// </summary>
         public TimeSpan CacheTtl { get; set; } = TimeSpan.FromHours(1);
 
         /// <summary>
+        /// How long negative DNS MX lookup results (no MX records found) are cached.
+        /// Defaults to 5 minutes so transient DNS issues do not lock out valid domains for an hour.
+        /// </summary>
+        public TimeSpan NegativeCacheTtl { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
         /// Optional URL to fetch an up-to-date disposable email blocklist from.
-        /// When null the embedded blocklist is used exclusively.
+        /// When null, <see cref="DefaultBlocklistUrl"/> is used by auto-refresh services,
+        /// and the embedded blocklist is used until updated.
         /// </summary>
         public string? BlocklistUpdateUrl { get; set; }
+
+        /// <summary>
+        /// How often the built-in background refresh service updates the disposable blocklist
+        /// when registered via <c>AddEmailDomainValidatorAutoRefresh</c>. Defaults to 24 hours.
+        /// </summary>
+        public TimeSpan BlocklistRefreshInterval { get; set; } = TimeSpan.FromDays(1);
+
+        /// <summary>
+        /// When true (default), <c>AddEmailDomainValidatorAutoRefresh</c> performs an initial blocklist fetch
+        /// on application startup before waiting for <see cref="BlocklistRefreshInterval"/>.
+        /// </summary>
+        public bool RefreshBlocklistOnStartup { get; set; } = true;
 
         /// <summary>
         /// When true, falls back to checking A/AAAA records if no MX records are found (RFC 5321 §5.1).

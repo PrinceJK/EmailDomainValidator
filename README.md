@@ -21,10 +21,12 @@
   - [Static API](#static-api)
 - [Advanced Features](#advanced-features)
   - [Domain Typo Correction & Suggestions](#domain-typo-correction--suggestions)
+  - [Email Canonicalization / Anti-Abuse Normalization](#email-canonicalization--anti-abuse-normalization)
   - [B2B Corporate Email Enforcement (Free & Role-Based Detection)](#b2b-corporate-email-enforcement-free--role-based-detection)
   - [DataAnnotations Model Validation (`[ValidateEmailDomain]`)](#dataannotations-model-validation-validateemaildomain)
   - [Custom Whitelists, Blacklists & TLD Filtering](#custom-whitelists-blacklists--tld-filtering)
   - [High-Throughput Streaming Batch Validation](#high-throughput-streaming-batch-validation)
+  - [Observability (OpenTelemetry Metrics & Logging)](#observability-opentelemetry-metrics--logging)
 - [Real-World Integration Examples](#real-world-integration-examples)
   - [ASP.NET Core Model Binding & DTOs](#aspnet-core-model-binding--dtos)
   - [Minimal APIs](#minimal-apis)
@@ -88,14 +90,16 @@ flowchart TD
 - **10,400+ Embedded Disposable Domains**: Compiled directly into the binary with zero external runtime file dependencies.
 - **Subdomain Evasion Protection**: Automatically identifies and blocks throwaway subdomains (e.g. `user@sub.mailinator.com`).
 - **Domain Typo Detection**: Detects mistyped domains (`gamil.com`, `hotmial.com`, `outlok.com`) and suggests corrections against 50+ popular providers.
+- **Email Canonicalization**: Normalizes provider aliases (`j.o.h.n+trial2@googlemail.com` → `john@gmail.com`) to prevent duplicate free-trial signups.
 - **Free Webmail & Consumer Detection**: Identify consumer addresses (`@gmail.com`, `@yahoo.com`, `@outlook.com`) to enforce business/work emails in B2B applications.
 - **Role-Based Email Detection**: Flags generic/shared inboxes (`admin@`, `support@`, `billing@`, `sales@`, `noreply@`, etc.) with sub-addressing support (`support+urgent@`).
 - **Custom Whitelists, Blacklists & TLD Rules**: Easily whitelist company domains, block competitor domains, or block risky top-level domains (`.xyz`, `.top`, `.click`).
 - **`[ValidateEmailDomain]` DataAnnotation**: Built-in attribute for ASP.NET Core models and DTOs with automatic dependency injection resolution.
-- **High-Throughput Batch Validation**: Stream validation over collections with `ValidateBatchAsync` powered by `System.Threading.Channels` and bounded concurrency.
-- **Real DNS MX Verification**: Performs DNS MX queries via [DnsClient.NET](https://github.com/MichaCo/DnsClient.NET), filtering out RFC 7505 Null MX records.
-- **High Performance & Safety**: Powered by .NET 8+ `FrozenSet<string>`, source-generated regular expressions (`[GeneratedRegex]`), bounded LRU memory caching, and SSRF protections.
-- **Modern .NET**: Native support for **.NET 8 (LTS)** and **.NET 10**, Native AOT ready.
+- **High-Throughput Batch Validation**: Stream validation over collections with `ValidateBatchAsync` powered by `System.Threading.Channels`, bounded concurrency, and single-flight DNS coalescing.
+- **Built-in Automatic Blocklist Refresh**: One-line `AddEmailDomainValidatorAutoRefresh()` background service keeps disposable domains up-to-date at runtime with zero restarts.
+- **Real DNS MX Verification**: Performs DNS MX queries via [DnsClient.NET](https://github.com/MichaCo/DnsClient.NET), filtering out RFC 7505 Null MX records, with separate `CacheTtl` and `NegativeCacheTtl`.
+- **Observability & Safety**: Native OpenTelemetry `Meter` metrics, structured `[LoggerMessage]` logging, .NET 8+ `FrozenSet<string>`, `[GeneratedRegex]`, bounded LRU memory cache, and hardened SSRF/redirect defenses.
+- **Modern .NET**: Native support for **.NET 8 (LTS)** and **.NET 10**, verified `IsAotCompatible` & `IsTrimmable`.
 
 ---
 
@@ -310,6 +314,39 @@ await foreach (ValidationResult result in emailValidator.ValidateBatchAsync(emai
 }
 ```
 
+### Email Canonicalization / Anti-Abuse Normalization
+
+Prevent duplicate free-trial or promo abuse by normalizing provider aliases (`+tag` sub-addressing, Gmail dot-insensitivity, and `googlemail.com` → `gmail.com`):
+
+```csharp
+string canonical = EmailValidator.NormalizeEmail("J.o.h.n+trial2@googlemail.com");
+// Returns: "john@gmail.com"
+
+// Dots are preserved on providers where dots are significant (Outlook, corporate domains):
+string corporate = EmailValidator.NormalizeEmail("Jane.Doe+promo@company.com");
+// Returns: "jane.doe@company.com"
+
+// ValidationResult also exposes NormalizedEmail automatically:
+ValidationResult result = await emailValidator.ValidateEmailWithResultAsync("J.o.h.n+free@gmail.com");
+Console.WriteLine(result.NormalizedEmail); // "john@gmail.com"
+```
+
+### Observability (OpenTelemetry Metrics & Logging)
+
+`EmailDomainValidator` ships with zero-dependency `System.Diagnostics.Metrics` instrumentation and structured `ILogger` diagnostics:
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .WithMetrics(metrics => metrics.AddMeter(EmailValidatorMetrics.MeterName));
+```
+
+Published instruments:
+- `email_validator.validations` (counter, tagged by `result` and `reason`)
+- `email_validator.dns.lookups` (counter, tagged by `result`: `valid`, `invalid`, `error`)
+- `email_validator.dns.lookup_duration` (histogram in `ms`)
+- `email_validator.dns.cache_hits` (counter, tagged by `result`)
+- `email_validator.blocklist.updates` (counter, tagged by `status`: `success`, `error`)
+
 ---
 
 ## Real-World Integration Examples
@@ -377,18 +414,22 @@ Tune library behavior via `EmailValidatorOptions`:
 builder.Services.AddEmailDomainValidator(options =>
 {
     // --- DNS & Caching ---
-    options.CacheTtl = TimeSpan.FromHours(1);            // DNS cache TTL (Default: 1 hour)
+    options.CacheTtl = TimeSpan.FromHours(1);            // Positive DNS cache TTL (Default: 1 hour)
+    options.NegativeCacheTtl = TimeSpan.FromMinutes(5);  // Negative DNS cache TTL (Default: 5 minutes)
     options.CacheSizeLimit = 50_000;                     // Max cache entries (Default: 50,000)
     options.DnsTimeout = TimeSpan.FromSeconds(3);        // DNS lookup timeout (Default: 3 seconds)
     options.RejectNullMx = true;                         // Reject RFC 7505 Null MX (Default: false)
     options.AllowAddressRecordFallback = false;          // Fallback to A/AAAA if no MX (Default: false)
 
-    // --- Disposable & Security ---
+    // --- Disposable, Auto-Refresh & Security ---
     options.BlockDisposableSubdomains = true;            // Block throwaway subdomains (Default: true)
+    options.BlocklistUpdateUrl = EmailValidatorOptions.DefaultBlocklistUrl;
+    options.BlocklistRefreshInterval = TimeSpan.FromDays(1); // Auto-refresh cadence (Default: 24 hours)
+    options.RefreshBlocklistOnStartup = true;            // Fetch on startup when auto-refresh enabled (Default: true)
     options.MaxBlocklistSizeBytes = 10 * 1024 * 1024;    // Remote list max download size (Default: 10 MB)
 
     // --- Typo Suggestions ---
-    options.EnableTypoSuggestions = true;                // Suggest corrections for typos (Default: false)
+    options.EnableTypoSuggestions = true;                // Suggest corrections for typos (Default: true)
     options.MaxTypoDistance = 2;                         // Max Damerau-Levenshtein distance (Default: 2)
 
     // --- B2B & List Filtering ---
@@ -406,18 +447,29 @@ builder.Services.AddEmailDomainValidator(options =>
 
 The library ships with **10,400+ precompiled disposable domains** embedded directly in the binary from [disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains).
 
-Since new temporary email services appear regularly, you can refresh the blocklist at runtime without redeploying:
+### Automatic Runtime Refresh (Recommended for ASP.NET Core)
+
+Enable the built-in background refresh service in `Program.cs` so your app stays up-to-date automatically without redeploying:
 
 ```csharp
-await emailValidator.UpdateBlocklistAsync(
-    "https://raw.githubusercontent.com/disposable-email-domains/disposable-email-domains/master/disposable_email_blocklist.conf"
-);
+builder.Services
+    .AddEmailDomainValidator()
+    .AddEmailDomainValidatorAutoRefresh(refreshInterval: TimeSpan.FromDays(1));
 ```
 
-The updated set is swapped in atomically with zero downtime.
+### Manual Runtime Refresh
+
+You can also trigger an atomic, zero-downtime refresh on demand:
+
+```csharp
+await emailValidator.UpdateBlocklistAsync(EmailValidatorOptions.DefaultBlocklistUrl);
+
+// Or using the configured options.BlocklistUpdateUrl:
+await emailValidator.UpdateBlocklistAsync();
+```
 
 > [!NOTE]
-> For security, `UpdateBlocklistAsync` enforces HTTPS and automatically blocks loopback (`127.0.0.1`), private networks (`10.x`, `192.168.x`, `172.16.x`), and cloud metadata services (`169.254.169.254`) to prevent Server-Side Request Forgery (SSRF).
+> For security, `UpdateBlocklistAsync` enforces HTTPS, validates every HTTP redirect hop, enforces a strict raw-byte streaming cap, and blocks loopback (`127.0.0.1`, `::1`), private networks (`10.x`, `192.168.x`, `172.16.x`, `fc00::/7`), CGNAT (`100.64.0.0/10`), and cloud metadata services (`169.254.169.254`) to prevent Server-Side Request Forgery (SSRF).
 
 ---
 
@@ -432,14 +484,16 @@ The updated set is swapped in atomically with zero downtime.
 | `IsFreeWebmail(email)` | `bool` | Checks if domain is a known consumer/free email provider. |
 | `IsRoleBasedEmail(email)` | `bool` | Checks if local part represents a shared/role-based mailbox. |
 | `SuggestDomainCorrection(email)` | `string?` | Returns a suggested domain if a close typo match is detected. |
+| `NormalizeEmail(email, ...)` | `string` | Canonicalizes email aliases (`+tags`, Gmail dots, `googlemail.com`). |
 | `HasValidMxRecords(email)` | `bool` | Synchronous DNS MX record check (with caching). |
-| `HasValidMxRecordsAsync(email, ct)` | `Task<bool>` | Asynchronous DNS MX record check (with caching). |
+| `HasValidMxRecordsAsync(email, ct)` | `Task<bool>` | Asynchronous DNS MX record check (with single-flight coalescing & caching). |
 | `ValidateEmail(email)` | `bool` | Combined validation pipeline check (sync). |
 | `ValidateEmailAsync(email, ct)` | `Task<bool>` | Combined validation pipeline check (async). |
 | `ValidateEmailWithResult(email)` | `ValidationResult` | Detailed validation result with reasons, flags, and suggestions (sync). |
 | `ValidateEmailWithResultAsync(email, ct)` | `Task<ValidationResult>` | Detailed validation result with reasons, flags, and suggestions (async). |
 | `ValidateBatchAsync(emails, maxConcurrency, ct)` | `IAsyncEnumerable<ValidationResult>` | High-throughput batch streaming validation. |
 | `UpdateBlocklistAsync(url, ct)` | `Task` | Securely downloads and replaces the active blocklist in memory. |
+| `UpdateBlocklistAsync(ct)` | `Task` | Refreshes the blocklist from the configured `BlocklistUpdateUrl`. |
 
 ### `ValidationFailureReason`
 
@@ -466,6 +520,7 @@ public class ValidationResult
     public bool IsValid { get; }
     public ValidationFailureReason FailureReason { get; }
     public string? Email { get; }
+    public string? NormalizedEmail { get; }
     public string? SuggestedEmail { get; }
     public string? SuggestedDomain { get; }
     public bool IsDisposable { get; }

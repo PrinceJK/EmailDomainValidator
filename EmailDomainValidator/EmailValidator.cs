@@ -31,6 +31,13 @@ namespace EmailDomainValidator
         public static string? SuggestDomainCorrection(string email) =>
             DefaultService.Value.SuggestDomainCorrection(email);
 
+        /// <summary>
+        /// Canonicalizes an email address to help detect provider aliases and duplicate signups
+        /// (e.g. <c>j.o.h.n+trial@googlemail.com</c> -&gt; <c>john@gmail.com</c>).
+        /// </summary>
+        public static string NormalizeEmail(string email, bool stripSubaddressing = true, bool stripProviderDots = true) =>
+            DefaultService.Value.NormalizeEmail(email, stripSubaddressing, stripProviderDots);
+
         /// <summary>Checks whether the email domain has resolvable MX records (sync).</summary>
         public static bool HasValidMxRecords(string email) =>
             DefaultService.Value.HasValidMxRecords(email);
