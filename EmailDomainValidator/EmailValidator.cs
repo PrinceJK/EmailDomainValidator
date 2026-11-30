@@ -9,6 +9,8 @@ namespace EmailDomainValidator
         private static readonly Lazy<EmailDomainValidatorService> DefaultService =
             new(() => new EmailDomainValidatorService());
 
+        internal static EmailDomainValidatorService DefaultInstance => DefaultService.Value;
+
         /// <summary>Checks whether the email address has a valid format.</summary>
         public static bool IsValidFormat(string email) =>
             DefaultService.Value.IsValidFormat(email);
@@ -65,5 +67,12 @@ namespace EmailDomainValidator
         /// </summary>
         public static Task UpdateBlocklistAsync(string url, CancellationToken cancellationToken = default) =>
             DefaultService.Value.UpdateBlocklistAsync(url, cancellationToken);
+
+        /// <summary>
+        /// Fetches a fresh blocklist from the configured <see cref="EmailValidatorOptions.BlocklistUpdateUrl"/>
+        /// and replaces the in-memory set.
+        /// </summary>
+        public static Task UpdateBlocklistAsync(CancellationToken cancellationToken = default) =>
+            DefaultService.Value.UpdateBlocklistAsync(cancellationToken);
     }
 }
