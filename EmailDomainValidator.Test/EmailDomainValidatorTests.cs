@@ -313,6 +313,37 @@ public class EmailDomainValidatorServiceTests
         Assert.True(svc.IsDisposableEmail("user@newblocked.com"));
         Assert.False(svc.IsDisposableEmail("user@mailinator.com"));
     }
+    [Fact]
+    public async Task UpdateBlocklistAsync_WithConfiguredBlocklistUpdateUrl_Succeeds()
+    {
+        var handler = new FakeHttpMessageHandler("configured-blocked.com\n");
+        var opts = new EmailValidatorOptions
+        {
+            BlocklistUpdateUrl = "http://fake-url/configured.txt",
+            AllowInsecureBlocklistUrls = true
+        };
+        using var svc = new EmailDomainValidatorService(opts, httpClient: new HttpClient(handler));
+
+        await svc.UpdateBlocklistAsync();
+
+        Assert.True(svc.IsDisposableEmail("user@configured-blocked.com"));
+        Assert.False(svc.IsDisposableEmail("user@mailinator.com"));
+    }
+
+    [Fact]
+    public async Task UpdateBlocklistAsync_WithoutConfiguredUrl_ThrowsInvalidOperationException()
+    {
+        using var svc = new EmailDomainValidatorService();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => svc.UpdateBlocklistAsync());
+    }
+
+    [Fact]
+    public void Dispose_CanBeCalledMultipleTimesSafely()
+    {
+        var svc = new EmailDomainValidatorService();
+        svc.Dispose();
+        svc.Dispose(); // Should be idempotent
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -336,10 +367,64 @@ public class SecurityTests
     [InlineData("https://10.0.0.1/blocklist.txt")]
     [InlineData("https://192.168.1.1/blocklist.txt")]
     [InlineData("https://172.16.0.1/blocklist.txt")]
+    [InlineData("https://100.64.0.1/blocklist.txt")]
+    [InlineData("https://224.0.0.1/blocklist.txt")]
+    [InlineData("https://[fc00::1]/blocklist.txt")]
+    [InlineData("https://[fd12:3456:789a::1]/blocklist.txt")]
+    [InlineData("https://[::]/blocklist.txt")]
     public async Task UpdateBlocklistAsync_RestrictedIp_ThrowsArgumentException(string url)
     {
         var svc = new EmailDomainValidatorService();
         await Assert.ThrowsAsync<ArgumentException>(() => svc.UpdateBlocklistAsync(url));
+    }
+
+    [Fact]
+    public async Task UpdateBlocklistAsync_RedirectToRestrictedIp_ThrowsArgumentException()
+    {
+        var handler = new RedirectHttpMessageHandler("https://127.0.0.1/secret.txt");
+        using var svc = new EmailDomainValidatorService(httpClient: new HttpClient(handler));
+
+        // Initial URL is public IP (93.184.216.34) to avoid external DNS, then redirects to loopback
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => svc.UpdateBlocklistAsync("https://93.184.216.34/blocklist.txt"));
+    }
+
+    [Fact]
+    public async Task UpdateBlocklistAsync_RedirectToHttp_ThrowsArgumentException()
+    {
+        var handler = new RedirectHttpMessageHandler("http://93.184.216.34/insecure.txt");
+        using var svc = new EmailDomainValidatorService(httpClient: new HttpClient(handler));
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => svc.UpdateBlocklistAsync("https://93.184.216.34/blocklist.txt"));
+    }
+
+    [Fact]
+    public async Task UpdateBlocklistAsync_TooManyRedirects_ThrowsInvalidOperationException()
+    {
+        var handler = new RedirectHttpMessageHandler("https://93.184.216.34/loop.txt");
+        var opts = new EmailValidatorOptions { AllowInsecureBlocklistUrls = true };
+        using var svc = new EmailDomainValidatorService(opts, httpClient: new HttpClient(handler));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => svc.UpdateBlocklistAsync("https://93.184.216.34/start.txt"));
+    }
+
+    [Fact]
+    public async Task UpdateBlocklistAsync_SingleLongLineExceedingBytes_ThrowsInvalidOperationException()
+    {
+        // Multi-byte UTF-8 payload without Content-Length header and without newlines
+        var payload = new string('é', 20); // 40 UTF-8 bytes
+        var handler = new ChunkedNoLengthHttpMessageHandler(payload);
+        var opts = new EmailValidatorOptions
+        {
+            AllowInsecureBlocklistUrls = true,
+            MaxBlocklistSizeBytes = 25
+        };
+        using var svc = new EmailDomainValidatorService(opts, httpClient: new HttpClient(handler));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => svc.UpdateBlocklistAsync("https://fake-url/utf8.txt"));
     }
 
     [Fact]
@@ -460,6 +545,20 @@ public class DependencyInjectionTests
             .AddSingleton(mockDns)
             .AddEmailDomainValidator()
             .BuildServiceProvider();
+
+        var svc = sp.GetRequiredService<IEmailDomainValidator>();
+        Assert.NotNull(svc);
+    }
+
+    [Fact]
+    public void AddEmailDomainValidator_UsesIsolatedCacheAndDoesNotRegisterGlobalMemoryCache()
+    {
+        var sp = new ServiceCollection()
+            .AddEmailDomainValidator(o => o.CacheSizeLimit = 100)
+            .BuildServiceProvider();
+
+        // Global IMemoryCache should not be forcibly registered or shared
+        Assert.Null(sp.GetService<Microsoft.Extensions.Caching.Memory.IMemoryCache>());
 
         var svc = sp.GetRequiredService<IEmailDomainValidator>();
         Assert.NotNull(svc);
@@ -733,6 +832,56 @@ public class ListFilteringTests
             Assert.NotEqual(ValidationFailureReason.BlockedTld, result.FailureReason);
         }
     }
+    [Fact]
+    public void BlockedDomains_CaseSensitiveUserHashSet_StillMatchesCaseInsensitively()
+    {
+        var opts = new EmailValidatorOptions
+        {
+            // Intentionally omit StringComparer.OrdinalIgnoreCase
+            BlockedDomains = new HashSet<string> { "Competitor.COM" }
+        };
+        using var svc = new EmailDomainValidatorService(opts);
+
+        var result = svc.ValidateEmailWithResult("ceo@competitor.com");
+        Assert.False(result.IsValid);
+        Assert.Equal(ValidationFailureReason.BlockedDomain, result.FailureReason);
+    }
+
+    [Fact]
+    public void AllowedDomains_CaseSensitiveUserHashSet_StillMatchesCaseInsensitively()
+    {
+        var opts = new EmailValidatorOptions
+        {
+            // Intentionally omit StringComparer.OrdinalIgnoreCase
+            AllowedDomains = new HashSet<string> { "MyCompany.ORG" }
+        };
+        using var svc = new EmailDomainValidatorService(opts);
+
+        var allowed = svc.ValidateEmailWithResult("alice@mycompany.org");
+        Assert.NotEqual(ValidationFailureReason.DomainNotAllowed, allowed.FailureReason);
+
+        var denied = svc.ValidateEmailWithResult("alice@other.org");
+        Assert.Equal(ValidationFailureReason.DomainNotAllowed, denied.FailureReason);
+    }
+
+    [Theory]
+    [InlineData("user@scam.top", true)]
+    [InlineData("user@laptop.com", false)]
+    [InlineData("user@mytop.com", false)]
+    public void BlockedTlds_WithoutLeadingDot_DoesNotFalselyMatchSubstrings(string email, bool shouldBeBlocked)
+    {
+        var opts = new EmailValidatorOptions
+        {
+            BlockedTlds = new HashSet<string> { "top" }
+        };
+        using var svc = new EmailDomainValidatorService(opts);
+
+        var result = svc.ValidateEmailWithResult(email);
+        if (shouldBeBlocked)
+            Assert.Equal(ValidationFailureReason.BlockedTld, result.FailureReason);
+        else
+            Assert.NotEqual(ValidationFailureReason.BlockedTld, result.FailureReason);
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -849,6 +998,29 @@ public class ValidateEmailDomainAttributeTests
         Assert.Single(results);
         Assert.Contains("Disposable", results[0].ErrorMessage);
     }
+    [Fact]
+    public void Attribute_WithDependencyInjectionContext_EnforcesCustomBlockedAndAllowedLists()
+    {
+        var sp = new ServiceCollection()
+            .AddEmailDomainValidator(o =>
+            {
+                o.BlockedDomains = new HashSet<string> { "Competitor.com" };
+                o.BlockedTlds = new HashSet<string> { "xyz" };
+            })
+            .BuildServiceProvider();
+
+        var blockedModel = new RegistrationModel { Email = "ceo@competitor.com" };
+        Assert.False(TryValidate(blockedModel, out var blockedResults, serviceProvider: sp));
+        Assert.Contains("domain is not allowed", blockedResults[0].ErrorMessage, StringComparison.OrdinalIgnoreCase);
+
+        var tldModel = new RegistrationModel { Email = "user@phish.xyz" };
+        Assert.False(TryValidate(tldModel, out var tldResults, serviceProvider: sp));
+        Assert.Contains("top-level domain", tldResults[0].ErrorMessage, StringComparison.OrdinalIgnoreCase);
+
+        var okModel = new RegistrationModel { Email = "user@example.com" };
+        Assert.True(TryValidate(okModel, out var okResults, serviceProvider: sp));
+        Assert.Empty(okResults);
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -951,4 +1123,53 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
         {
             Content = new StringContent(_responseContent)
         });
+}
+
+/// <summary>HTTP handler that always responds with a 302 redirect to a fixed location.</summary>
+internal sealed class RedirectHttpMessageHandler : HttpMessageHandler
+{
+    private readonly string _location;
+
+    public RedirectHttpMessageHandler(string location) => _location = location;
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.Found);
+        response.Headers.Location = new Uri(_location, UriKind.RelativeOrAbsolute);
+        return Task.FromResult(response);
+    }
+}
+
+/// <summary>HTTP handler returning a stream without Content-Length header to test streaming byte limits.</summary>
+internal sealed class ChunkedNoLengthHttpMessageHandler : HttpMessageHandler
+{
+    private readonly byte[] _bytes;
+
+    public ChunkedNoLengthHttpMessageHandler(string content)
+        => _bytes = System.Text.Encoding.UTF8.GetBytes(content);
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        var content = new PushStreamContent(_bytes);
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+    }
+
+    private sealed class PushStreamContent : HttpContent
+    {
+        private readonly byte[] _bytes;
+        public PushStreamContent(byte[] bytes) => _bytes = bytes;
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => stream.WriteAsync(_bytes, 0, _bytes.Length);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false; // Omit Content-Length header
+        }
+    }
 }

@@ -5,11 +5,22 @@
     <Nullable>enable</Nullable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);1591</NoWarn>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
     <PackageId>EmailDomainValidator</PackageId>
-    <VersionPrefix>2.1.0</VersionPrefix>
+    <VersionPrefix>2.1.1</VersionPrefix>
     <Authors>John Kehinde</Authors>
     <Description>A high-performance .NET library for complete email validation: format checking, disposable domain detection (10,400+ blocked domains), typo suggestions, B2B corporate filters (free webmail and role-based detection), DataAnnotation attributes, batch streaming, and real DNS MX record verification.</Description>
     <PackageTags>email;validation;disposable-email;mx-records;dns;email-validator;anti-spam;typo-detection;b2b;dataannotations;batch-validation</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/PrinceJK/EmailDomainValidator</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/PrinceJK/EmailDomainValidator.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
   </PropertyGroup>

@@ -43,5 +43,11 @@ namespace EmailDomainValidator
 
         /// <summary>Fetches a fresh blocklist from <paramref name="url"/> and replaces the in-memory set.</summary>
         Task UpdateBlocklistAsync(string url, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Fetches a fresh blocklist from the configured <see cref="EmailValidatorOptions.BlocklistUpdateUrl"/>
+        /// and replaces the in-memory set.
+        /// </summary>
+        Task UpdateBlocklistAsync(CancellationToken cancellationToken = default);
     }
 }
